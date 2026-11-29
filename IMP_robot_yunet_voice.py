@@ -147,11 +147,12 @@ class IMX500Camera:
             self.frame_width, self.frame_height = int(main_size[0]), int(main_size[1])
 
         # FPS tracking state
-        self._timestamps = deque(maxlen=max(2, fps_window_size))
+        _timestamps: deque[float] = deque(maxlen=max(2, fps_window_size))
         self._current_fps = 0.0
         self._print_fps_interval = print_fps_interval
         self._last_fps_log = time.monotonic()
         self.last_capture_ts = time.monotonic()
+        self.running: bool = True
 
         print(
             f"[TRACE] IMX500 camera started ({self.frame_width}x{self.frame_height}, "
@@ -164,7 +165,7 @@ class IMX500Camera:
         return self._current_fps
 
     def _update_fps(self, now):
-        self._timestamps.append(now)
+        self._timestamps: deque[float] = deque(maxlen=60)
         if len(self._timestamps) >= 2:
             elapsed = self._timestamps[-1] - self._timestamps[0]
             if elapsed > 0:
@@ -252,7 +253,7 @@ class IMX500Camera:
 # -----------------------------------------------------------------------------
 class RobotSpeaker:
     def __init__(self, max_queue_size=2):
-        self.speech_queue = queue.Queue(maxsize=max(1, max_queue_size))
+        self.speech_queue: "queue.Queue[str]" = queue.Queue(maxsize=max(1, max_queue_size))
         self.running = True
         self.is_speaking_now = False
         self._lock = threading.Lock()
@@ -1119,14 +1120,14 @@ class OfflineVoiceRecognizer:
 
         # Audio configuration (Matches ESP32-C3 firmware sample rate of 16kHz)
         self.target_rate = 16000
-        self.audio_buffer = deque(maxlen=250)
+        self.audio_buffer: deque[bytes] = deque(maxlen=250)
 
         self._lock = threading.Lock()
         self._speaking_active = False
         self._mute_until = 0.0
         self._needs_flush = False
         self._last_reject_tts_time = 0.0
-        self.speaker_embeddings = {}
+        self.speaker_embeddings: dict[str, Any] = {}
         self.voice_encoder = None
 
         print("[VOICE] Loading offline Vosk model...")
@@ -1170,6 +1171,7 @@ class OfflineVoiceRecognizer:
         )
         self.esp_baud_rate = int(globals().get("ESP_BAUD_RATE", 921600))
 
+        self.esp_audio_serial: Optional[Any] = None
         try:
             self.esp_audio_serial = serial.Serial(
                 self.esp_audio_port, self.esp_baud_rate, timeout=0.01
@@ -1610,10 +1612,11 @@ class MotorController:
 
     def _write_packet(self, packet: bytes, label: str):
         with self._io_lock:
-            if not self._ensure_connection():
+            if not self._ensure_connection() or self.ser is None:
                 return
+            ser = self.ser
             try:
-                self.ser.write(packet)
+                ser.write(packet)
                 if self.debug:
                     print(f"[SERIAL OUT] {label} | Hex: {packet.hex()}")
             except serial.SerialTimeoutException:
@@ -1623,7 +1626,7 @@ class MotorController:
             except Exception as e:
                 print(f"[WARNING] Serial write error ({label}): {e}")
                 try:
-                    self.ser.close()
+                    ser.close()
                 except Exception:
                     pass
                 self.ser = None
@@ -1828,7 +1831,7 @@ class LatestFrameWorker:
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.max_age_sec = float(max_age_sec)
 
-        self._in_q = queue.Queue(maxsize=1)
+        self._in_q: "queue.Queue[tuple[Any, float]]" = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
         self._latest_result = None
         self._stop_event = threading.Event()
@@ -2445,9 +2448,10 @@ class GestureDebouncer:
         )
 
         self._lock = threading.Lock()
-        self.window = deque(maxlen=win_len)
-        self.confirmed_cmd = None
-        self._last_seen_done_ts = None
+        window: Optional[Any] = None
+        self.window: deque[Any] = deque(maxlen=win_len)
+        self.confirmed_cmd: Optional[Any] = None
+        self._last_seen_done_ts: Optional[float] = None
 
     def reset(self):
         with self._lock:
@@ -2509,7 +2513,7 @@ def main():
     motor = MotorController(SERIAL_PORT, BAUD_RATE)
     face_db = FaceDatabase(DB_PATH)
     speaker = RobotSpeaker()
-    voice_queue = queue.Queue()
+    voice_queue: "queue.Queue[str]" = queue.Queue()
     voice_rec = None
     gesture_rec = None
 
@@ -2600,7 +2604,7 @@ def main():
     last_snapshot_time = 0.0
     snapshot_cooldown = 15.0
     photo_armed = True
-    last_greeted_times = {}
+    last_greeted_times: dict[str, float] = {}
     greeting_cooldown_seconds = 3600.0
 
     last_sent_source = None
@@ -2700,10 +2704,37 @@ def main():
         action_thresholds={"TAKE_PHOTO": 5},
     )
 
+    _tts_queue: "queue.Queue[str]" = queue.Queue(maxsize=4)
+
+    def _tts_worker() -> None:
+        while True:
+            text = _tts_queue.get()
+            try:
+                if text and speaker is not None:
+                    speaker.say(text)
+            except Exception as e:
+                print(f"[WARNING] TTS error: {e}", flush=True)
+            finally:
+                _tts_queue.task_done()
+
+    threading.Thread(target=_tts_worker, name="tts-worker", daemon=True).start()
+
     def say_async(text: Optional[str]) -> None:
         if not text or speaker is None:
             return
-        speaker.say(text)
+        try:
+            _tts_queue.put_nowait(text)
+        except queue.Full:
+            # Drop oldest queued phrase so speech stays responsive without blocking the loop
+            try:
+                _tts_queue.get_nowait()
+                _tts_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                _tts_queue.put_nowait(text)
+            except queue.Full:
+                pass
 
     try:
         _last_vip_summary = None
@@ -3177,23 +3208,26 @@ def main():
                 if active_target is not None:
                     raw_xmin, raw_ymin, raw_xmax, raw_ymax = active_target["bbox"]
 
-                    if not hasattr(servo_tracker, "smoothed_bbox") or servo_tracker.smoothed_bbox is None:
-                        servo_tracker.smoothed_bbox = [
+                    prev_bbox: Optional[list[float]] = getattr(servo_tracker, "smoothed_bbox", None)
+                    if prev_bbox is None or len(prev_bbox) != 4:
+                        new_bbox: list[float] = [
                             float(raw_xmin),
                             float(raw_ymin),
                             float(raw_xmax),
                             float(raw_ymax),
                         ]
                     else:
-                        sx1, sy1, sx2, sy2 = servo_tracker.smoothed_bbox
-                        servo_tracker.smoothed_bbox = [
-                            BOX_ALPHA * raw_xmin + (1.0 - BOX_ALPHA) * sx1,
-                            BOX_ALPHA * raw_ymin + (1.0 - BOX_ALPHA) * sy1,
-                            BOX_ALPHA * raw_xmax + (1.0 - BOX_ALPHA) * sx2,
-                            BOX_ALPHA * raw_ymax + (1.0 - BOX_ALPHA) * sy2,
+                        sx1, sy1, sx2, sy2 = prev_bbox
+                        new_bbox = [
+                            BOX_ALPHA * float(raw_xmin) + (1.0 - BOX_ALPHA) * float(sx1),
+                            BOX_ALPHA * float(raw_ymin) + (1.0 - BOX_ALPHA) * float(sy1),
+                            BOX_ALPHA * float(raw_xmax) + (1.0 - BOX_ALPHA) * float(sx2),
+                            BOX_ALPHA * float(raw_ymax) + (1.0 - BOX_ALPHA) * float(sy2),
                         ]
 
-                    xmin, ymin, xmax, ymax = [int(round(v)) for v in servo_tracker.smoothed_bbox]
+                    setattr(servo_tracker, "smoothed_bbox", new_bbox)
+
+                    xmin, ymin, xmax, ymax = [int(round(v)) for v in new_bbox]
                     target_bbox = [xmin, ymin, xmax, ymax]
                     target_x_center = int((xmin + xmax) / 2)
                     person_box_height = float(max(0, ymax - ymin))
@@ -3206,8 +3240,9 @@ def main():
                     if manual_voice_override is None:
                         current_frame_command = latest_dist_cmd
                         current_source = "TRACKING_DISTANCE"
+
                 else:
-                    servo_tracker.smoothed_bbox = None
+                    setattr(servo_tracker, "smoothed_bbox", None)
                     target_bbox = None
                     target_x_center = None
                     dist_ctrl.reset()
@@ -3358,24 +3393,22 @@ def main():
 
                         ALPHA = 0.35
                         raw_y_center = int((target_bbox[1] + target_bbox[3]) / 2)
-                        if (
-                            not hasattr(servo_tracker, "smoothed_x")
-                            or servo_tracker.smoothed_x is None
-                            or not hasattr(servo_tracker, "smoothed_y")
-                            or servo_tracker.smoothed_y is None
-                        ):
-                            servo_tracker.smoothed_x = float(target_x_center)
-                            servo_tracker.smoothed_y = float(raw_y_center)
-                        else:
-                            servo_tracker.smoothed_x = (ALPHA * target_x_center) + (
-                                (1.0 - ALPHA) * servo_tracker.smoothed_x
-                            )
-                            servo_tracker.smoothed_y = (ALPHA * raw_y_center) + (
-                                (1.0 - ALPHA) * servo_tracker.smoothed_y
-                            )
 
-                        steering_error = int(round(servo_tracker.smoothed_x - (img_w // 2)))
-                        vertical_error = int(round(servo_tracker.smoothed_y - (img_h // 2)))
+                        prev_x: Optional[float] = getattr(servo_tracker, "smoothed_x", None)
+                        prev_y: Optional[float] = getattr(servo_tracker, "smoothed_y", None)
+
+                        if prev_x is None or prev_y is None:
+                            new_x = float(target_x_center)
+                            new_y = float(raw_y_center)
+                        else:
+                            new_x = (ALPHA * float(target_x_center)) + ((1.0 - ALPHA) * float(prev_x))
+                            new_y = (ALPHA * float(raw_y_center)) + ((1.0 - ALPHA) * float(prev_y))
+
+                        setattr(servo_tracker, "smoothed_x", new_x)
+                        setattr(servo_tracker, "smoothed_y", new_y)
+
+                        steering_error = int(round(new_x - (img_w // 2)))
+                        vertical_error = int(round(new_y - (img_h // 2)))
 
                         DEADZONE_X = 24
                         DEADZONE_Y = 24
@@ -3386,13 +3419,14 @@ def main():
                             vertical_error = 0
 
                         MAX_STEP = 1.2
-                        pan_delta = max(-MAX_STEP, min(MAX_STEP, steering_error * 0.012))
-                        tilt_delta = max(-MAX_STEP, min(MAX_STEP, vertical_error * 0.012))
-                        servo_tracker.pan_angle = max(
-                            PAN_MIN, min(PAN_MAX, servo_tracker.pan_angle - pan_delta)
+                        pan_delta: float = max(-MAX_STEP, min(MAX_STEP, float(steering_error) * 0.012))
+                        tilt_delta: float = max(-MAX_STEP, min(MAX_STEP, float(vertical_error) * 0.012))
+
+                        servo_tracker.pan_angle = int(
+                            round(max(PAN_MIN, min(PAN_MAX, float(servo_tracker.pan_angle) - pan_delta)))
                         )
-                        servo_tracker.tilt_angle = max(
-                            TILT_MIN, min(TILT_MAX, servo_tracker.tilt_angle - tilt_delta)
+                        servo_tracker.tilt_angle = int(
+                            round(max(TILT_MIN, min(TILT_MAX, float(servo_tracker.tilt_angle) - tilt_delta)))
                         )
 
                         if servo_tracker.pan_angle <= PAN_MIN or servo_tracker.pan_angle >= PAN_MAX:
@@ -3405,12 +3439,13 @@ def main():
                         is_tracking_active = True
 
                         turn_boost = int(abs(steering_error) * 0.25)
+                        drive_speed: int
                         if current_frame_command != "STOP":
-                            drive_speed = max(
-                                BASE_FOLLOW_SPEED, min(90, BASE_FOLLOW_SPEED + turn_boost)
+                            drive_speed = int(
+                                max(BASE_FOLLOW_SPEED, min(90, BASE_FOLLOW_SPEED + turn_boost))
                             )
                         elif abs(steering_error) > 0:
-                            drive_speed = max(15, min(60, int(abs(steering_error) * 0.35)))
+                            drive_speed = int(max(15, min(60, abs(steering_error) * 0.35)))
                         else:
                             drive_speed = 0
 
@@ -3430,8 +3465,8 @@ def main():
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 165, 0), 2)
 
                     else:
-                        servo_tracker.smoothed_x = None
-                        servo_tracker.smoothed_y = None
+                        setattr(servo_tracker, "smoothed_x", None)
+                        setattr(servo_tracker, "smoothed_y", None)
                         is_tracking_active = False
 
                         current_frame_command = "STOP"
