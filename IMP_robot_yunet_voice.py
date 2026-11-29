@@ -147,7 +147,7 @@ class IMX500Camera:
             self.frame_width, self.frame_height = int(main_size[0]), int(main_size[1])
 
         # FPS tracking state
-        _timestamps: deque[float] = deque(maxlen=max(2, fps_window_size))
+        self._timestamps: deque[float] = deque(maxlen=max(2, fps_window_size))
         self._current_fps = 0.0
         self._print_fps_interval = print_fps_interval
         self._last_fps_log = time.monotonic()
@@ -165,7 +165,7 @@ class IMX500Camera:
         return self._current_fps
 
     def _update_fps(self, now):
-        self._timestamps: deque[float] = deque(maxlen=60)
+        self._timestamps.append(now)
         if len(self._timestamps) >= 2:
             elapsed = self._timestamps[-1] - self._timestamps[0]
             if elapsed > 0:
