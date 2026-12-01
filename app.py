@@ -1,68 +1,197 @@
-from flask import Flask, Response, render_template_string, request, jsonify
-import requests
-import time
-import serial
+import os
 import threading
+import time
 from datetime import datetime
+
+import requests
+import serial
+from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
 # Persistent path for your Arduino Giga
 SERIAL_PORT = "/dev/ttyACM0"
+BAUD_RATE = 115200
+RECONNECT_INTERVAL_SEC = 1.5
 
-# Global variables
+# Locks to protect shared telemetry/mode state and serial port access
+state_lock = threading.Lock()
+serial_io_lock = threading.Lock()
+
+# Shared state
 current_lat = 1.3521
 current_lon = 103.8198
 current_heading = 0
 current_roll = 0.0
 current_pitch = 0.0
+current_fix_status = 0
 robot_mode = "AUTONOMOUS"
 arduino_connected = False
 last_gps_time = "Never"
 
-# Initialize Serial connection using the stable path
-try:
-    arduino = serial.Serial(SERIAL_PORT, 115200, timeout=1)
-    time.sleep(2)  # Allow connection to settle
-    arduino_connected = True
-    print("Connected to Arduino Giga via Serial")
-except Exception as e:
-    print(f"Warning: Could not connect to Arduino: {e}")
-    arduino = None
-    arduino_connected = False
+arduino = None
+last_reconnect_attempt = 0.0
 
-def send_to_arduino(command_string):
-    if arduino and arduino.is_open:
+
+def _close_serial_locked() -> None:
+    """Close current serial handle. Caller must hold serial_io_lock."""
+    global arduino
+    if arduino is not None:
         try:
-            arduino.write((command_string + '\n').encode('utf-8'))
+            if arduino.is_open:
+                arduino.close()
+        except Exception:
+            pass
+        arduino = None
+
+
+def ensure_serial_connected(force: bool = False) -> bool:
+    """Ensure /dev/ttyACM0 is open; reconnect periodically if dropped."""
+    global arduino, arduino_connected, last_reconnect_attempt
+
+    now = time.monotonic()
+    with serial_io_lock:
+        if arduino is not None and arduino.is_open and os.path.exists(SERIAL_PORT):
+            with state_lock:
+                arduino_connected = True
+            return True
+
+        # Clean up dead/missing port handle if needed
+        if arduino is not None:
+            _close_serial_locked()
+            with state_lock:
+                arduino_connected = False
+
+        if not force and (now - last_reconnect_attempt) < RECONNECT_INTERVAL_SEC:
+            return False
+
+        last_reconnect_attempt = now
+        if not os.path.exists(SERIAL_PORT):
+            with state_lock:
+                arduino_connected = False
+            return False
+
+        try:
+            ser = serial.Serial(
+                SERIAL_PORT,
+                BAUD_RATE,
+                timeout=0.0,        # Non-blocking read()
+                write_timeout=0.05  # Bounded write timeout
+            )
+            time.sleep(2.0)  # Allow Giga R1 USB CDC serial to settle after open/reset
+            arduino = ser
+            with state_lock:
+                arduino_connected = True
+            print(f"Connected to Arduino Giga on {SERIAL_PORT}")
+            return True
+        except Exception as e:
+            _close_serial_locked()
+            with state_lock:
+                arduino_connected = False
+            print(f"Serial reconnect failed ({SERIAL_PORT}): {e}")
+            return False
+
+
+# Initial connection attempt at startup
+ensure_serial_connected(force=True)
+
+
+def send_to_arduino(command_string: str) -> bool:
+    global arduino_connected
+    payload = (command_string + "\n").encode("utf-8")
+
+    with serial_io_lock:
+        if arduino is None or not arduino.is_open:
+            return False
+        try:
+            arduino.write(payload)
+            return True
         except Exception as e:
             print(f"Serial write error: {e}")
-
-# Background thread to continuously read incoming data from Arduino (GPS + Heading + IMU strings)
-def serial_reader_thread():
-    global current_lat, current_lon, current_heading, current_roll, current_pitch, last_gps_time, arduino_connected
-    while True:
-        if arduino and arduino.is_open:
-            try:
-                arduino_connected = True
-                if arduino.in_waiting > 0:
-                    line = arduino.readline().decode('utf-8', errors='ignore').strip()
-                    if line.startswith("G:"):
-                        parts = line[2:].split(',')
-                        if len(parts) >= 5:
-                            current_lat = float(parts[0])
-                            current_lon = float(parts[1])
-                            current_heading = int(float(parts[2]))
-                            current_roll = float(parts[3])
-                            current_pitch = float(parts[4])
-                            if len(parts) >= 6:
-                                current_fix_status = int (parts[5])
-            except Exception as e:
-                print(f"Serial read error: {e}")
+            _close_serial_locked()
+            with state_lock:
                 arduino_connected = False
+            return False
+
+
+def parse_g_line(line: str) -> None:
+    global current_lat, current_lon, current_heading, current_roll, current_pitch, current_fix_status, last_gps_time
+
+    if not line.startswith("G:"):
+        return
+
+    parts = line[2:].strip().split(",")
+    if len(parts) < 5:
+        return
+
+    try:
+        lat = float(parts[0])
+        lon = float(parts[1])
+        heading = int(float(parts[2]))
+        roll = float(parts[3])
+        pitch = float(parts[4])
+        fix = int(parts[5]) if len(parts) >= 6 else 0
+    except ValueError:
+        return
+
+    now_str = datetime.now().strftime("%H:%M:%S")
+    with state_lock:
+        current_lat = lat
+        current_lon = lon
+        current_heading = heading
+        current_roll = roll
+        current_pitch = pitch
+        current_fix_status = fix
+        last_gps_time = now_str
+
+
+# Background thread to non-blockingly read incoming G: telemetry and reconnect on drop
+def serial_reader_thread() -> None:
+    global arduino_connected
+    rx_buffer = bytearray()
+
+    while True:
+        if not ensure_serial_connected(force=False):
+            rx_buffer.clear()
+            time.sleep(0.1)
+            continue
+
+        chunk = b""
+        read_failed = False
+
+        with serial_io_lock:
+            if arduino is None or not arduino.is_open:
+                read_failed = True
+            else:
+                try:
+                    avail = arduino.in_waiting
+                    if avail > 0:
+                        chunk = arduino.read(avail)
+                    with state_lock:
+                        arduino_connected = True
+                except Exception as e:
+                    print(f"Serial read error: {e}")
+                    _close_serial_locked()
+                    read_failed = True
+
+        if read_failed:
+            rx_buffer.clear()
+            with state_lock:
+                arduino_connected = False
+            time.sleep(0.1)
+            continue
+
+        if chunk:
+            rx_buffer.extend(chunk)
+            while b"\n" in rx_buffer:
+                raw_line, _, remainder = rx_buffer.partition(b"\n")
+                rx_buffer = bytearray(remainder)
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if line:
+                    parse_g_line(line)
         else:
-            arduino_connected = False
-        time.sleep(0.05)
+            time.sleep(0.01)
+
 
 # Start background serial listener thread
 reader_thread = threading.Thread(target=serial_reader_thread, daemon=True)
@@ -318,6 +447,10 @@ HTML_TEMPLATE = """
                         <span id="pitch-display" style="color: #00bcd4;">0.0°</span>
                     </div>
                     <div class="status-item">
+                        <p>GPS Fix</p>
+                        <span id="gps-fix" style="color: #ff9800;">No Fix</span>
+                    </div>
+                    <div class="status-item">
                         <p>Last GPS Update</p>
                         <span id="gps-time" style="color: #2196F3;">Never</span>
                     </div>
@@ -437,11 +570,18 @@ HTML_TEMPLATE = """
                 document.getElementById('pitch-display').innerText = data.pitch + "°";
                 document.getElementById('gps-time').innerText = data.last_gps_time;
 
+                let fixEl = document.getElementById('gps-fix');
+                if (data.gps_fix) {
+                    fixEl.innerText = "3D Fix";
+                    fixEl.style.color = "#4CAF50";
+                } else {
+                    fixEl.innerText = "No Fix";
+                    fixEl.style.color = "#ff9800";
+                }
+
                 // Update Map Marker coordinates dynamically
                 let newLatLng = [data.lat, data.lon];
                 robotMarker.setLatLng(newLatLng);
-                // Optionally pan map to robot location:
-                // map.panTo(newLatLng);
             });
         }, 2000);
 
@@ -502,79 +642,105 @@ HTML_TEMPLATE = """
 </html>
 """
 
-@app.route('/')
+
+@app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE, current_lat=current_lat, current_lon=current_lon)
+    with state_lock:
+        lat_val = current_lat
+        lon_val = current_lon
+    return render_template_string(HTML_TEMPLATE, current_lat=lat_val, current_lon=lon_val)
 
-@app.route('/status')
+
+@app.route("/status")
 def system_status():
-    return jsonify({
-        "arduino_connected": arduino_connected,
-        "mode": robot_mode,
-        "last_gps_time": last_gps_time,
-        "lat": current_lat,
-        "lon": current_lon,
-        "heading": current_heading,
-        "roll": current_roll,
-        "pitch": current_pitch
-    })
+    with state_lock:
+        return jsonify({
+            "arduino_connected": arduino_connected,
+            "mode": robot_mode,
+            "last_gps_time": last_gps_time,
+            "gps_fix": current_fix_status,
+            "lat": current_lat,
+            "lon": current_lon,
+            "heading": current_heading,
+            "roll": current_roll,
+            "pitch": current_pitch,
+        })
 
-@app.route('/control/mode', methods=['POST'])
+
+@app.route("/control/mode", methods=["POST"])
 def control_mode():
     global robot_mode
-    data = request.json
-    robot_mode = data.get('mode', 'AUTONOMOUS')
-    
-    cmd = f"MODE:{robot_mode}"
-    send_to_arduino(cmd)
-    print(f"System Mode Changed -> {robot_mode}")
-    
-    return jsonify({"status": "success", "mode": robot_mode})
+    data = request.get_json(silent=True) or {}
+    mode = str(data.get("mode", "AUTONOMOUS")).upper()
+    if mode not in ("AUTONOMOUS", "MANUAL"):
+        mode = "AUTONOMOUS"
 
-@app.route('/control/drive', methods=['POST'])
+    with state_lock:
+        robot_mode = mode
+
+    cmd = f"MODE:{mode}"
+    send_to_arduino(cmd)
+    print(f"System Mode Changed -> {mode}")
+
+    return jsonify({"status": "success", "mode": mode})
+
+
+@app.route("/control/drive", methods=["POST"])
 def control_drive():
-    if robot_mode != "MANUAL":
+    with state_lock:
+        mode = robot_mode
+    if mode != "MANUAL":
         return jsonify({"status": "ignored", "reason": "Robot is in Autonomous mode"})
-    
-    data = request.json
-    angle = round(data.get('angle', 0))
-    force = round(data.get('force', 0) * 100)
-    
+
+    data = request.get_json(silent=True) or {}
+    angle = int(round(float(data.get("angle", 0))))
+    force = max(0, min(100, int(round(float(data.get("force", 0)) * 100))))
+
     cmd = f"D:{angle},{force}"
     send_to_arduino(cmd)
     return jsonify({"status": "success", "angle": angle, "force": force})
 
-@app.route('/control/action', methods=['POST'])
+
+@app.route("/control/action", methods=["POST"])
 def control_action():
-    if robot_mode != "MANUAL" and request.json.get('action') != 'stop':
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action", "")).strip()
+
+    with state_lock:
+        mode = robot_mode
+    if mode != "MANUAL" and action.lower() != "stop":
         return jsonify({"status": "ignored", "reason": "Robot is in Autonomous mode"})
-    
-    data = request.json
-    action = data.get('action')
-    
+
     cmd = f"A:{action}"
     send_to_arduino(cmd)
     return jsonify({"status": "success", "action": action})
 
-@app.route('/video_feed/<cam_id>')
+
+@app.route("/video_feed/<cam_id>")
 def video_feed(cam_id):
     if cam_id not in ESP32_CAMS:
         return "Camera not found", 404
-    
+
     target_url = ESP32_CAMS[cam_id]
-    
+
     def generate():
         while True:
+            resp = None
             try:
-                req = requests.get(target_url, stream=True, timeout=5)
-                for chunk in req.iter_content(chunk_size=1024):
+                resp = requests.get(target_url, stream=True, timeout=5)
+                for chunk in resp.iter_content(chunk_size=1024):
                     if chunk:
                         yield chunk
+            except GeneratorExit:
+                break
             except Exception:
                 time.sleep(0.5)
-                continue
+            finally:
+                if resp is not None:
+                    resp.close()
 
-    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=1234567890')
-    
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True, use_reloader=False)
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=1234567890")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
