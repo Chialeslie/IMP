@@ -4,8 +4,8 @@ import serial
 from pathlib import Path
 
 # --- CONFIGURATION ---
-DURATION = 7          
-TOTAL_SAMPLES = 5
+DURATION = 4          
+TOTAL_SAMPLES = 8
 BASE_OUTPUT_DIR = Path("authorized_voices")
 BASE_OUTPUT_DIR.mkdir(exist_ok=True)
 
