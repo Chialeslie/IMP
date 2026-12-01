@@ -44,6 +44,7 @@ float imuGyroZ = 0;
 
 unsigned long lastPiPacketReceived = 0;
 unsigned long lastFlaskGpsSend = 0;
+
 // -------------------------------------------------------------
 // MOTOR AND SENSOR PIN CONFIGURATION
 // -------------------------------------------------------------
@@ -82,7 +83,7 @@ const unsigned long LINK_TIMEOUT = 2000;
 bool isConnected = false;
 String uartStatusMessage = "LISTENING FOR TELEMETRY...";
 
-// Autonomous State Variables
+// Autonomous & Avoidance State Variables
 String piCommand = "IDLE";
 bool piEmergencyStop = false;
 int targetSteeringError = 0; 
@@ -93,14 +94,42 @@ int currentDriveMode = 11;
 int joystickAngle = 0;
 int joystickForce = 0;
 
+enum AvoidState {
+  AVOID_NONE,
+  AVOID_BACKUP,
+  AVOID_TURN,
+  AVOID_PROBE,
+  AVOID_HOLD
+};
+
+AvoidState avoidState = AVOID_NONE;
+unsigned long avoidStateStart = 0;
+unsigned long frontClearSince = 0;
+int avoidTurnDir = 0; // -1 = turn left, +1 = turn right
+uint8_t avoidRetryCount = 0;
+const uint8_t MAX_AVOID_RETRIES = 3;
+
+// Avoidance Timing Constants (ms)
+const unsigned long AVOID_BACKUP_MS = 400;
+const unsigned long AVOID_TURN_MS   = 450;
+const unsigned long AVOID_PROBE_MS  = 300;
+const unsigned long HOLD_DURATION_MS = 2500;
+const unsigned long HOLD_CLEAR_DEBOUNCE_MS = 350;
+
+// Avoidance Motor Speed Constants (PWM)
+const int AVOID_BACKUP_SPEED = 150;
+const int AVOID_TURN_SPEED   = 150;
+const int AVOID_PROBE_SPEED  = 140;
+
 // Servo Declaration
 Servo panServo;
 Servo tiltServo;
 const int Pan = 2;
 const int Tilt = 3;
 
+// -------------------------------------------------------------
 // HELPER FUNCTIONS FOR ULTRASONIC SENSORS
-
+// -------------------------------------------------------------
 int getSensorDistance(int trigPin, int echoPin) {
   digitalWrite(trigPin, LOW);
   delayMicroseconds(4);
@@ -115,7 +144,10 @@ int getSensorDistance(int trigPin, int echoPin) {
   if (distance > 2 && distance <= 40) return 1;
   return 0;
 }
-// HW-039 motor driver function
+
+// -------------------------------------------------------------
+// HW-039 MOTOR DRIVER FUNCTIONS
+// -------------------------------------------------------------
 void move(int RMotorP, int RMotorN, int LMotorP, int LMotorN) {
   digitalWrite(R_EN, HIGH); 
   digitalWrite(L_EN, HIGH);  
@@ -124,6 +156,7 @@ void move(int RMotorP, int RMotorN, int LMotorP, int LMotorN) {
   analogWrite(L_RPWM, LMotorP);
   analogWrite(L_LPWM, LMotorN);
 }
+
 void move_forward(int Speed = 200) { move(Speed, 0, 0, Speed); }
 void move_backward(int Speed = 200) { move(0, Speed, Speed, 0); }
 void move_left(int SpeedR = 200, int SpeedL = 100) { move(SpeedR, 0, 0, SpeedL); }    
@@ -132,39 +165,49 @@ void move_stop() { move(0, 0, 0, 0); }
 void turn_spot_left(int Speed = 200)  { move(0, Speed, 0, Speed); }
 void turn_spot_right(int Speed = 200) { move(Speed, 0, Speed, 0); }
 
-// HW-039 motor driver for tracking 
-void TrackingSpeed (int leftSpeed, int rightSpeed) {
-  int l_rpwm = 0, l_lpwm = 0;
-  int r_rpwm = 0, r_lpwm = 0;
+void resetAvoidance() {
+  avoidState = AVOID_NONE;
+  avoidTurnDir = 0;
+  avoidRetryCount = 0;
+  avoidStateStart = 0;
+  frontClearSince = 0;
+}
 
-  // Left Motor Direction & Speed
+// HW-039 motor driver for tracking:
+// leftSpeed  -> L_LPWM (forward) / L_RPWM (reverse)
+// rightSpeed -> R_RPWM (forward) / R_LPWM (reverse)
+void TrackingSpeed(int leftSpeed, int rightSpeed) {
+  int r_rpwm = 0, r_lpwm = 0;
+  int l_rpwm = 0, l_lpwm = 0;
+
   if (leftSpeed > 0) {
-    l_lpwm = constrain(leftSpeed, 0, 255);
+    l_lpwm = constrain(leftSpeed, 0, 150);
     l_rpwm = 0;
   } else if (leftSpeed < 0) {
     l_lpwm = 0;
-    l_rpwm = constrain(abs(leftSpeed), 0, 255);
+    l_rpwm = constrain(abs(leftSpeed), 0, 150);
   }
 
-  // Right Motor Direction & Speed
   if (rightSpeed > 0) {
-    r_rpwm = constrain(rightSpeed, 0, 255);
+    r_rpwm = constrain(rightSpeed, 0, 150);
     r_lpwm = 0;
   } else if (rightSpeed < 0) {
     r_rpwm = 0;
-    r_lpwm = constrain(abs(rightSpeed), 0, 255);
+    r_lpwm = constrain(abs(rightSpeed), 0, 150);
   }
 
   move(r_rpwm, r_lpwm, l_rpwm, l_lpwm);
 }
 
-// servo function
+// Servo helper
 void moveServo(Servo &s, int degrees, int maxDegrees) {
   int pulse = map(degrees, 0, maxDegrees, 500, 2500);
   s.writeMicroseconds(pulse);
 }
 
+// -------------------------------------------------------------
 // STATIC UI INITIALIZATION
+// -------------------------------------------------------------
 void setupUI() {
   display.fillScreen(GC9A01A_BLACK);
   display.fillRect(0, 0, 800, 60, GC9A01A_BLUE);
@@ -179,7 +222,7 @@ void setupUI() {
   display.setTextColor(GC9A01A_WHITE);
   display.setCursor(30, 75);  display.print("LINK STATUS : ");
   display.setCursor(30, 105); display.print("DRIVE MODE  : ");
-  display.setCursor(30, 135); display.print("PAN ANGLE  : ");
+  display.setCursor(30, 135); display.print("PAN ANGLE   : ");
   display.setCursor(30, 165); display.print("TILT ANGLE  : ");
   
   display.drawFastHLine(30, 195, 350, GC9A01A_BLUE);
@@ -190,113 +233,266 @@ void setupUI() {
   display.setCursor(30, 330); display.print("IMU ROLL: ");
   display.setCursor(30, 355); display.print("IMU PCH : ");
 
-  display.setCursor(420, 75); display.print("PI 5 CMD   : ");
-  display.setCursor(420, 110); display.print("TRACKING   : ");
-  display.setCursor(420, 145); display.print("OBSTACLE SENSORS:");
-  display.setCursor(420, 180); display.print("FRONT: ");
-  display.setCursor(620, 180); display.print("BACK : ");
-  display.setCursor(420, 215); display.print("LEFT : ");
-  display.setCursor(620, 215); display.print("RIGHT: ");
+  display.setCursor(420, 75);  display.print("PI 5 CMD  : ");
+  display.setCursor(420, 110); display.print("TRACKING  : ");
+  display.setCursor(420, 145); display.print("AVOID     : ");
+  display.setCursor(420, 180); display.print("FRONT:");
+  display.setCursor(595, 180); display.print("BACK :");
+  display.setCursor(420, 215); display.print("LEFT :");
+  display.setCursor(595, 215); display.print("RIGHT:");
 
   display.drawRect(30, 380, 740, 65, GC9A01A_WHITE);
   display.setCursor(50, 402);
   display.setTextSize(2);
   display.setTextColor(GC9A01A_WHITE);
-  display.print("UART STATUS : LISTENING FOR TELEMETRY...");
+  display.print("UART STATUS: LISTENING FOR TELEMETRY...");
 }
 
-// DYNAMIC UI DRAWING ROUTINE
+// -------------------------------------------------------------
+// DYNAMIC UI DRAWING ROUTINE (REDRAWS ONLY CHANGED FIELDS)
+// -------------------------------------------------------------
 void updateUI() {
+  static bool initialized = false;
+  static bool prevConnected = false;
+  static int prevDriveMode = -999;
+  static int prevPanAngle = -999;
+  static int prevTiltAngle = -999;
+  static bool prevGpsFix = false;
+  static double prevLat = 0.0;
+  static double prevLon = 0.0;
+  static uint8_t prevSats = 255;
+  static int prevHeading = -999;
+  static float prevRoll = -999.0f;
+  static float prevPitch = -999.0f;
+  static String prevPiCommand = "";
+  static String prevPiStatus = "";
+  static AvoidState prevAvoidState = (AvoidState)-1;
+  static uint8_t prevAvoidRetryCount = 255;
+  static int prevHoldTenths = -1;
+  static int prevObsFront = -1;
+  static int prevObsBack = -1;
+  static int prevObsLeft = -1;
+  static int prevObsRight = -1;
+  static String prevUartStatus = "";
+
   display.setTextSize(2);
-  display.setCursor(200, 75);
-  if (isConnected) {
-    display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
-    display.print("CONNECTED   ");
-  } else {
-    display.setTextColor(GC9A01A_RED, GC9A01A_BLACK);
-    display.print("DISCONNECTED");
+
+  if (!initialized || isConnected != prevConnected) {
+    prevConnected = isConnected;
+    display.setCursor(200, 75);
+    if (isConnected) {
+      display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
+      display.print("CONNECTED   ");
+    } else {
+      display.setTextColor(GC9A01A_RED, GC9A01A_BLACK);
+      display.print("DISCONNECTED");
+    }
   }
 
-  display.setCursor(200, 105);
-  if (currentDriveMode == 10) {
-    display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
-    display.print("MANUAL    ");
-  } else if (currentDriveMode == 11) {
-    display.setTextColor(GC9A01A_YELLOW, GC9A01A_BLACK);
-    display.print("AUTONOMOUS");
-  } else {
-    display.setTextColor(GC9A01A_RED, GC9A01A_BLACK);
-    display.print("UNKNOWN   ");
+  if (!initialized || currentDriveMode != prevDriveMode) {
+    prevDriveMode = currentDriveMode;
+    display.setCursor(200, 105);
+    if (currentDriveMode == 10) {
+      display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
+      display.print("MANUAL    ");
+    } else if (currentDriveMode == 11) {
+      display.setTextColor(GC9A01A_YELLOW, GC9A01A_BLACK);
+      display.print("AUTONOMOUS");
+    } else {
+      display.setTextColor(GC9A01A_RED, GC9A01A_BLACK);
+      display.print("UNKNOWN   ");
+    }
   }
 
-  display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
-  display.setCursor(200, 135);
-  display.print(currentPanAngle); display.print(" deg   ");
+  if (!initialized || currentPanAngle != prevPanAngle) {
+    prevPanAngle = currentPanAngle;
+    display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
+    display.setCursor(200, 135);
+    display.print(currentPanAngle);
+    display.print(" deg   ");
+  }
 
-  display.setCursor(200, 165);
-  display.print(currentTiltAngle); display.print(" deg   ");
+  if (!initialized || currentTiltAngle != prevTiltAngle) {
+    prevTiltAngle = currentTiltAngle;
+    display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
+    display.setCursor(200, 165);
+    display.print(currentTiltAngle);
+    display.print(" deg   ");
+  }
 
-  if (currentGPS.fix) {
+  uint8_t displaySats = currentGPS.fix ? currentGPS.satellites : (uint8_t)gps.satellites.value();
+  bool gpsChanged = !initialized || (currentGPS.fix != prevGpsFix) || (displaySats != prevSats) || (currentGPS.fix && (currentGPS.latitude != prevLat || currentGPS.longitude != prevLon));
+
+  if (gpsChanged) {
+    prevGpsFix = currentGPS.fix;
+    prevSats = displaySats;
+    prevLat = currentGPS.latitude;
+    prevLon = currentGPS.longitude;
+
+    if (currentGPS.fix) {
+      display.setTextColor(GC9A01A_CYAN, GC9A01A_BLACK);
+      display.setCursor(150, 210);
+      display.print(currentGPS.latitude, 6);
+      display.print("  ");
+      display.setCursor(150, 240);
+      display.print(currentGPS.longitude, 6);
+      display.print("  ");
+      display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
+      display.setCursor(150, 270);
+      display.print(currentGPS.satellites);
+      display.print(" (3D FIX) ");
+    } else {
+      display.setTextColor(GC9A01A_YELLOW, GC9A01A_BLACK);
+      display.setCursor(150, 210);
+      display.print("SEARCHING...  ");
+      display.setCursor(150, 240);
+      display.print("SEARCHING...  ");
+      display.setCursor(150, 270);
+      display.print(displaySats);
+      display.print(" (NO LOCK)  ");
+    }
+  }
+
+  if (!initialized || currentHeading != prevHeading) {
+    prevHeading = currentHeading;
+    display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
+    display.setCursor(150, 300);
+    display.print(currentHeading);
+    display.print(" deg   ");
+  }
+
+  if (!initialized || imuRoll != prevRoll) {
+    prevRoll = imuRoll;
+    display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
+    display.setCursor(150, 330);
+    display.print(imuRoll, 1);
+    display.print(" deg   ");
+  }
+
+  if (!initialized || imuPitch != prevPitch) {
+    prevPitch = imuPitch;
+    display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
+    display.setCursor(150, 355);
+    display.print(imuPitch, 1);
+    display.print(" deg   ");
+  }
+
+  if (!initialized || piCommand != prevPiCommand) {
+    prevPiCommand = piCommand;
+    String shownCmd = (piCommand.length() > 15) ? piCommand.substring(0, 15) : piCommand;
+    display.setCursor(555, 75);
     display.setTextColor(GC9A01A_CYAN, GC9A01A_BLACK);
-    display.setCursor(150, 210); display.print(currentGPS.latitude, 6);  display.print("  ");
-    display.setCursor(150, 240); display.print(currentGPS.longitude, 6); display.print("  ");
-    display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
-    display.setCursor(150, 270); display.print(currentGPS.satellites); display.print(" (3D FIX) ");
-  } else {
-    display.setTextColor(GC9A01A_YELLOW, GC9A01A_BLACK);
-    display.setCursor(150, 210); display.print("SEARCHING...  ");
-    display.setCursor(150, 240); display.print("SEARCHING...  ");
-    display.setCursor(150, 270); display.print(gps.satellites.value()); display.print(" (NO LOCK)  ");
+    display.print(shownCmd);
+    for (size_t i = shownCmd.length(); i < 15; i++) {
+      display.print(" ");
+    }
   }
 
-  display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
-  display.setCursor(150, 300);
-  display.print(currentHeading); display.print(" deg   ");
-
-  display.setCursor(150, 330);
-  display.print(imuRoll, 1); display.print(" deg   ");
-
-  display.setCursor(150, 355);
-  display.print(imuPitch, 1); display.print(" deg   ");
-
-  display.setCursor(570, 75);
-  display.setTextColor(GC9A01A_CYAN, GC9A01A_BLACK);
-  display.print(piCommand);
-  for (size_t i = piCommand.length(); i < 12; i++) {
-    display.print(" ");
-  }
-  display.setCursor(570, 110);
-  display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
-  display.print(piStatus);
-  for (size_t i = piStatus.length(); i < 12; i++) {
-    display.print(" ");
+  if (!initialized || piStatus != prevPiStatus) {
+    prevPiStatus = piStatus;
+    String shownStatus = (piStatus.length() > 15) ? piStatus.substring(0, 15) : piStatus;
+    display.setCursor(555, 110);
+    display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
+    display.print(shownStatus);
+    for (size_t i = shownStatus.length(); i < 15; i++) {
+      display.print(" ");
+    }
   }
 
-  display.setCursor(500, 180);
-  display.setTextColor(ObstacleFront ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
-  display.print(ObstacleFront ? "DETECTED " : "CLEAR    ");
+  int holdTenths = 0;
+  if (avoidState == AVOID_HOLD) {
+    unsigned long elapsed = millis() - avoidStateStart;
+    unsigned long remainingMs = (elapsed < HOLD_DURATION_MS) ? (HOLD_DURATION_MS - elapsed) : 0;
+    holdTenths = (int)((remainingMs + 99) / 100);
+  }
 
-  display.setCursor(700, 180);
-  display.setTextColor(ObstacleBack ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
-  display.print(ObstacleBack ? "DETECTED " : "CLEAR    ");
+  bool avoidChanged = !initialized || (avoidState != prevAvoidState) || (avoidRetryCount != prevAvoidRetryCount) || (avoidState == AVOID_HOLD && holdTenths != prevHoldTenths);
 
-  display.setCursor(500, 215);
-  display.setTextColor(ObstacleLeft ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
-  display.print(ObstacleLeft ? "DETECTED " : "CLEAR    ");
+  if (avoidChanged) {
+    prevAvoidState = avoidState;
+    prevAvoidRetryCount = avoidRetryCount;
+    prevHoldTenths = holdTenths;
 
-  display.setCursor(700, 215);
-  display.setTextColor(ObstacleRight ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
-  display.print(ObstacleRight ? "DETECTED " : "CLEAR    ");
+    display.setCursor(555, 145);
+    if (avoidState == AVOID_HOLD) {
+      display.setTextColor(GC9A01A_RED, GC9A01A_BLACK);
+      display.print("HOLD ");
+      display.print(holdTenths / 10);
+      display.print(".");
+      display.print(holdTenths % 10);
+      display.print("s R");
+      display.print(avoidRetryCount);
+      display.print("/");
+      display.print(MAX_AVOID_RETRIES);
+      display.print("   ");
+    } else {
+      if (avoidState == AVOID_BACKUP) {
+        display.setTextColor(GC9A01A_YELLOW, GC9A01A_BLACK);
+        display.print("BACKUP ");
+      } else if (avoidState == AVOID_TURN) {
+        display.setTextColor(GC9A01A_MAGENTA, GC9A01A_BLACK);
+        display.print("TURN   ");
+      } else if (avoidState == AVOID_PROBE) {
+        display.setTextColor(GC9A01A_CYAN, GC9A01A_BLACK);
+        display.print("PROBE  ");
+      } else {
+        display.setTextColor(GC9A01A_GREEN, GC9A01A_BLACK);
+        display.print("NONE   ");
+      }
+      display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
+      display.print("R");
+      display.print(avoidRetryCount);
+      display.print("/");
+      display.print(MAX_AVOID_RETRIES);
+      display.print("      ");
+    }
+  }
 
-  display.fillRect(45, 400, 715, 30, GC9A01A_BLACK);
-  display.setCursor(50, 402);
-  display.setTextSize(2);
-  display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
-  display.print("UART STATUS: ");
-  display.print(uartStatusMessage);
+  if (!initialized || ObstacleFront != prevObsFront) {
+    prevObsFront = ObstacleFront;
+    display.setCursor(495, 180);
+    display.setTextColor(ObstacleFront ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
+    display.print(ObstacleFront ? "HIT  " : "CLEAR");
+  }
+
+  if (!initialized || ObstacleBack != prevObsBack) {
+    prevObsBack = ObstacleBack;
+    display.setCursor(665, 180);
+    display.setTextColor(ObstacleBack ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
+    display.print(ObstacleBack ? "HIT  " : "CLEAR");
+  }
+
+  if (!initialized || ObstacleLeft != prevObsLeft) {
+    prevObsLeft = ObstacleLeft;
+    display.setCursor(495, 215);
+    display.setTextColor(ObstacleLeft ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
+    display.print(ObstacleLeft ? "HIT  " : "CLEAR");
+  }
+
+  if (!initialized || ObstacleRight != prevObsRight) {
+    prevObsRight = ObstacleRight;
+    display.setCursor(665, 215);
+    display.setTextColor(ObstacleRight ? GC9A01A_RED : GC9A01A_GREEN, GC9A01A_BLACK);
+    display.print(ObstacleRight ? "HIT  " : "CLEAR");
+  }
+
+  if (!initialized || uartStatusMessage != prevUartStatus) {
+    prevUartStatus = uartStatusMessage;
+    String shownUart = (uartStatusMessage.length() > 44) ? uartStatusMessage.substring(0, 44) : uartStatusMessage;
+    display.fillRect(45, 400, 715, 30, GC9A01A_BLACK);
+    display.setCursor(50, 402);
+    display.setTextSize(2);
+    display.setTextColor(GC9A01A_WHITE, GC9A01A_BLACK);
+    display.print("UART STATUS: ");
+    display.print(shownUart);
+  }
+
+  initialized = true;
 }
 
+// -------------------------------------------------------------
 // SENSORS & SERIAL PARSERS
+// -------------------------------------------------------------
 void parseGPS() {
   while (Serial1.available() > 0) {
     gps.encode(Serial1.read());
@@ -317,18 +513,14 @@ void parseCompass() {
     
     int16_t x, y, z;
     if (compass.getRawMagnetic(&x, &y, &z)) {
-      
       float calibrated_x = (float)(x - x_offset);
       float calibrated_y = (float)(y - y_offset);
 
       if (calibrated_x != 0 || calibrated_y != 0) {
-        // X points front, Y points left -> atan2(-y, x) yields a clockwise heading
         float calcHeading = atan2(-calibrated_y, calibrated_x) * 180.0 / PI;
-        
         if (calcHeading < 0) {
           calcHeading += 360.0;
         }
-        
         currentHeading = (int)calcHeading;
       }
     }
@@ -362,56 +554,51 @@ void parsePiSerial() {
     isConnected = true;
     uint8_t header = Serial.peek();
 
-    // --- USE HEADER BYTE TO DIFFERENTIATE THE MESSAGE RECEIVED FROM PI ---
     if (header == 0xFF) {
       Serial.read();
       lastPiPacketReceived = millis();
       piEmergencyStop = true;
       piCommand = "EMERGENCY";
       uartStatusMessage = "PKT: 0xFF (Emergency Stop)";
+      resetAvoidance();
       move_stop();
     } 
     else if (header == 0x01) {
+      if (Serial.available() < 3) return;
+
       Serial.read();
       lastPiPacketReceived = millis();
       piEmergencyStop = false;
       piStatus = "TRACKING";
       piCommand = "TRACKING";
       uartStatusMessage = "PKT: 0x01 (Tracking Data)";
-      unsigned long startTime = millis();
-      while (Serial.available() < 2 && millis() - startTime < 200) {}
-      
-      if (Serial.available() >= 2) {
-        targetSteeringError = Serial.read() - 100;
-        targetBaseSpeed = Serial.read();
-      }
+
+      targetSteeringError = Serial.read() - 100;
+      targetBaseSpeed = Serial.read();
     }
     else if (header == 0x02) {
+      if (Serial.available() < 5) return;
+
       Serial.read();
       lastPiPacketReceived = millis();
       uartStatusMessage = "PKT: 0x02 (Pan/Tilt + Track)";
-      unsigned long startTime = millis();
-      while (Serial.available() < 4 && millis() - startTime < 200) {}
-      
-      if (Serial.available() >= 4) {
-        uint8_t rawPanByte = Serial.read();
-        uint8_t rawTiltByte = Serial.read();
-        uint8_t rawErrorByte = Serial.read();
-        uint8_t rawSpeedByte = Serial.read();
 
-        currentPanAngle = constrain(rawPanByte, 30, 240);
-        currentTiltAngle = constrain(rawTiltByte, 0, 180);
-        moveServo(panServo, currentPanAngle, 270);
-        moveServo(tiltServo, currentTiltAngle, 180);
+      uint8_t rawPanByte = Serial.read();
+      uint8_t rawTiltByte = Serial.read();
+      uint8_t rawErrorByte = Serial.read();
+      uint8_t rawSpeedByte = Serial.read();
 
-        piEmergencyStop = false;
-        piStatus = "TRACKING";
-        piCommand = "TRACKING";
-        targetSteeringError = rawErrorByte - 100;
-        targetBaseSpeed = rawSpeedByte;
-      }
+      currentPanAngle = constrain(rawPanByte, 30, 240);
+      currentTiltAngle = constrain(rawTiltByte, 0, 180);
+      moveServo(panServo, currentPanAngle, 270);
+      moveServo(tiltServo, currentTiltAngle, 180);
+
+      piEmergencyStop = false;
+      piStatus = "TRACKING";
+      piCommand = "TRACKING";
+      targetSteeringError = rawErrorByte - 100;
+      targetBaseSpeed = rawSpeedByte;
     }
-
     else if (header == 0x03) {
       Serial.read();
       uartStatusMessage = "PKT: 0x03 (Text Cmd)";
@@ -419,21 +606,19 @@ void parsePiSerial() {
       textCmd.trim();
       processTextCommand(textCmd);
     }
-
     else if (header == 0x04) {
       Serial.read();
       lastPiPacketReceived = millis();
       uartStatusMessage = "PKT: 0x04 (Fall Detected)";
-      digitalWrite(BUZZER_PIN, HIGH); // Turn buzzer ON
+      digitalWrite(BUZZER_PIN, HIGH);
       piCommand = "ALARM";
       piStatus = "BUZZER_ACTIVE";
     }
-
     else if (header == 0x05) {
       Serial.read();
       lastPiPacketReceived = millis();
       uartStatusMessage = "PKT: 0x05 (Fall Cleared)";
-      digitalWrite(BUZZER_PIN, LOW); // Turn buzzer OFF
+      digitalWrite(BUZZER_PIN, LOW);
     }
     else {
       String textCmd = Serial.readStringUntil('\n');
@@ -453,6 +638,7 @@ void processTextCommand(String textCmd) {
 
   if (textCmd.startsWith("MODE:")) {
     String modeStr = textCmd.substring(5);
+    resetAvoidance();
     if (modeStr == "MANUAL") {
       currentDriveMode = 10;
       piCommand = "MANUAL";
@@ -467,6 +653,9 @@ void processTextCommand(String textCmd) {
     String cmd = textCmd.substring(2);
     piCommand = cmd;
     piStatus = "MANUAL";
+    if (cmd != "TRACKING") {
+      resetAvoidance();
+    }
 
     if (currentDriveMode == 10) {
       if (cmd == "FORWARD") move_forward();
@@ -481,20 +670,13 @@ void processTextCommand(String textCmd) {
   if (textCmd.startsWith("D:")) {
     piCommand = "JOYSTICK";
     piStatus = "MANUAL";
+    resetAvoidance();
 
     if (currentDriveMode == 10) {
       int commaIndex = textCmd.indexOf(',');
       if (commaIndex != -1) {
         joystickAngle = textCmd.substring(2, commaIndex).toInt();
         joystickForce = textCmd.substring(commaIndex + 1).toInt();
-        // if (joystickForce == 0) {
-        //   move_stop();
-        // } else {
-        //   if (joystickAngle >= 45 && joystickAngle < 135) move_forward(map(joystickForce, 0, 100, 100, 200));
-        //   else if (joystickAngle >= 225 && joystickAngle < 315) move_backward(map(joystickForce, 0, 100, 100, 200));
-        //   else if (joystickAngle >= 135 && joystickAngle < 225) move_left(map(joystickForce, 0, 100, 100, 200), map(joystickForce, 0, 100, 100, 200));
-        //   else move_right(map(joystickForce, 0, 100, 100, 200), map(joystickForce, 0, 100, 100, 200));
-        // }
       }
     }
     return;
@@ -503,13 +685,16 @@ void processTextCommand(String textCmd) {
   int colonIndex = textCmd.indexOf(':');
   String cmd = (colonIndex != -1) ? textCmd.substring(colonIndex + 1) : textCmd;
   piCommand = cmd;
+  if (cmd != "TRACKING") {
+    resetAvoidance();
+  }
 
   if (currentDriveMode == 10) {
     if (cmd == "FORWARD") move_forward();
-      else if (cmd == "BACKWARD") move_backward();
-      else if (cmd == "STOP") move_stop();
-      else if (cmd == "LEFT") move_left();
-      else if (cmd == "RIGHT") move_right();
+    else if (cmd == "BACKWARD") move_backward();
+    else if (cmd == "STOP") move_stop();
+    else if (cmd == "LEFT") move_left();
+    else if (cmd == "RIGHT") move_right();
   }
 }
 
@@ -517,7 +702,8 @@ void processTextCommand(String textCmd) {
 // SETUP
 // -------------------------------------------------------------
 void setup() {
-  Serial.begin(115200);   
+  Serial.begin(115200);
+  Serial.setTimeout(20);
   Serial1.begin(9600);    
 
   panServo.attach(Pan, 500, 2500);
@@ -534,7 +720,7 @@ void setup() {
   Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission(true);
   delay(50); 
 
-  // Initialize QMC5883P Compass using the library
+  // Initialize QMC5883P Compass
   if (!compass.begin()) {
     Serial.println("Failed to find QMC5883P chip");
   } else {
@@ -609,6 +795,7 @@ void loop() {
     if (piCommand != "IDLE" && piCommand != "DISCONNECTED") {
       piCommand = "IDLE";
       piStatus = "NONE";
+      resetAvoidance();
       move_stop();
     }
   } else {
@@ -625,36 +812,158 @@ void loop() {
     }
   }
 
+  bool activeJoystick = (currentDriveMode == 10 && piCommand == "JOYSTICK" && joystickForce > 0);
+  bool isMovingForward = (piCommand == "FORWARD") || (currentDriveMode == 11 && piCommand == "TRACKING") || (activeJoystick && joystickAngle >= 45 && joystickAngle < 135);
+  bool isReversing = (piCommand == "BACKWARD") || (activeJoystick && joystickAngle >= 225 && joystickAngle < 315);
+  bool isTurningLeft = (piCommand == "LEFT") || (activeJoystick && joystickAngle >= 135 && joystickAngle < 225);
+  bool isTurningRight = (piCommand == "RIGHT") || (activeJoystick && (joystickAngle >= 315 || joystickAngle < 45));
+  bool obstacleBlocked = (isMovingForward && ObstacleFront == 1) || (isReversing && ObstacleBack == 1) || (isTurningLeft && ObstacleLeft == 1) || (isTurningRight && ObstacleRight == 1);
+
   if (currentDriveMode == 11) { 
-    if (piEmergencyStop || ObstacleFront == 1) {
+    if (piEmergencyStop) {
+      resetAvoidance();
       move_stop();
     }
     else if (piCommand == "TRACKING") {
-      int leftSpeed = constrain(targetBaseSpeed - targetSteeringError, -255, 255);
-      int rightSpeed = constrain(targetBaseSpeed + targetSteeringError, -255, 255);
-      TrackingSpeed(leftSpeed, rightSpeed);
-    } 
-    else if (piCommand == "FORWARD") {
-      move_forward();
-    }
-    else if (piCommand == "BACKWARD") {
-      move_backward();
-    }
-    else if (piCommand == "LEFT") {
-      move_left();
-    }
-    else if (piCommand == "RIGHT") {
-      move_right();
-    }
-    else if (piCommand == "STOP" || piCommand == "IDLE") {
-      move_stop();
+      if (avoidState == AVOID_NONE && ObstacleFront == 1) {
+        if (avoidRetryCount >= MAX_AVOID_RETRIES) {
+          avoidState = AVOID_HOLD;
+          avoidStateStart = millis();
+          frontClearSince = 0;
+          move_stop();
+        } else {
+          avoidRetryCount++;
+          if (ObstacleBack == 0) {
+            avoidState = AVOID_BACKUP;
+            avoidStateStart = millis();
+            move_backward(AVOID_BACKUP_SPEED);
+          } else {
+            avoidState = AVOID_TURN;
+            avoidStateStart = millis();
+            avoidTurnDir = (ObstacleLeft == 1 || targetSteeringError > 0) ? 1 : -1;
+          }
+        }
+      }
+      else if (avoidState == AVOID_BACKUP) {
+        if (ObstacleBack == 1 || millis() - avoidStateStart >= AVOID_BACKUP_MS) {
+          avoidState = AVOID_TURN;
+          avoidStateStart = millis();
+          avoidTurnDir = (ObstacleLeft == 1 || targetSteeringError > 0) ? 1 : -1;
+        } else {
+          move_backward(AVOID_BACKUP_SPEED);
+        }
+      }
+      else if (avoidState == AVOID_TURN) {
+        bool turnBlocked = (avoidTurnDir < 0 && ObstacleLeft == 1) || (avoidTurnDir > 0 && ObstacleRight == 1);
+        bool turnTimedOut = (millis() - avoidStateStart >= AVOID_TURN_MS);
+
+        if (turnBlocked || turnTimedOut) {
+          move_stop();
+          if (ObstacleFront == 0 && !turnBlocked) {
+            avoidState = AVOID_PROBE;
+            avoidStateStart = millis();
+            move_forward(AVOID_PROBE_SPEED);
+          } else {
+            if (avoidRetryCount >= MAX_AVOID_RETRIES) {
+              avoidState = AVOID_HOLD;
+              avoidStateStart = millis();
+              frontClearSince = 0;
+            } else {
+              avoidRetryCount++;
+              avoidTurnDir = -avoidTurnDir;
+              avoidStateStart = millis();
+            }
+          }
+        } else {
+          if (avoidTurnDir < 0) turn_spot_left(AVOID_TURN_SPEED);
+          else turn_spot_right(AVOID_TURN_SPEED);
+        }
+      }
+      else if (avoidState == AVOID_PROBE) {
+        if (ObstacleFront == 1) {
+          move_stop();
+          if (avoidRetryCount >= MAX_AVOID_RETRIES) {
+            avoidState = AVOID_HOLD;
+            avoidStateStart = millis();
+            frontClearSince = 0;
+          } else {
+            avoidRetryCount++;
+            if (ObstacleBack == 0) {
+              avoidState = AVOID_BACKUP;
+              avoidStateStart = millis();
+            } else {
+              avoidState = AVOID_TURN;
+              avoidStateStart = millis();
+              avoidTurnDir = (ObstacleLeft == 1 || targetSteeringError > 0) ? 1 : -1;
+            }
+          }
+        } else if (millis() - avoidStateStart >= AVOID_PROBE_MS) {
+          move_stop();
+          resetAvoidance();
+        } else {
+          move_forward(AVOID_PROBE_SPEED);
+        }
+      }
+      else if (avoidState == AVOID_HOLD) {
+        move_stop();
+        unsigned long now = millis();
+
+        if (ObstacleFront == 0) {
+          if (frontClearSince == 0) {
+            frontClearSince = now;
+          }
+        } else {
+          frontClearSince = 0;
+        }
+
+        bool debouncedClear = (frontClearSince != 0) && (now - frontClearSince >= HOLD_CLEAR_DEBOUNCE_MS);
+        bool holdExpired = (now - avoidStateStart >= HOLD_DURATION_MS);
+
+        if (debouncedClear || holdExpired) {
+          resetAvoidance();
+        }
+      }
+      else if (avoidState == AVOID_NONE) {
+        int steer = targetSteeringError;
+        if (steer > 0 && ObstacleRight == 1) {
+          steer = 0;
+        } else if (steer < 0 && ObstacleLeft == 1) {
+          steer = 0;
+        }
+
+        int leftSpeed = constrain(targetBaseSpeed + steer, -255, 255);
+        int rightSpeed = constrain(targetBaseSpeed - steer, -255, 255);
+        TrackingSpeed(leftSpeed, rightSpeed);
+      }
     }
     else {
-      move_stop();
+      resetAvoidance();
+      if (obstacleBlocked) {
+        move_stop();
+      }
+      else if (piCommand == "FORWARD") {
+        move_forward();
+      }
+      else if (piCommand == "BACKWARD") {
+        move_backward();
+      }
+      else if (piCommand == "LEFT") {
+        move_left();
+      }
+      else if (piCommand == "RIGHT") {
+        move_right();
+      }
+      else if (piCommand == "STOP" || piCommand == "IDLE") {
+        move_stop();
+      }
+      else {
+        move_stop();
+      }
     }
   } 
   else if (currentDriveMode == 10) {
-    if (piEmergencyStop || ObstacleFront == 1) {
+    resetAvoidance();
+    if (piEmergencyStop || obstacleBlocked) {
       move_stop();
     }
     else if (piCommand == "FORWARD") {
@@ -694,6 +1003,7 @@ void loop() {
       move_stop();
     }
   } else {
+    resetAvoidance();
     move_stop();
   }
     
