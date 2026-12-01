@@ -36,6 +36,7 @@ import numpy as np
 import threading
 import pyaudio
 import pyttsx3
+import shlex
 import subprocess
 import pickle
 import librosa
@@ -147,11 +148,12 @@ class IMX500Camera:
             self.frame_width, self.frame_height = int(main_size[0]), int(main_size[1])
 
         # FPS tracking state
-        self._timestamps = deque(maxlen=max(2, fps_window_size))
+        self._timestamps: deque[float] = deque(maxlen=max(2, fps_window_size))
         self._current_fps = 0.0
         self._print_fps_interval = print_fps_interval
         self._last_fps_log = time.monotonic()
         self.last_capture_ts = time.monotonic()
+        self.running: bool = True
 
         print(
             f"[TRACE] IMX500 camera started ({self.frame_width}x{self.frame_height}, "
@@ -252,7 +254,7 @@ class IMX500Camera:
 # -----------------------------------------------------------------------------
 class RobotSpeaker:
     def __init__(self, max_queue_size=2):
-        self.speech_queue = queue.Queue(maxsize=max(1, max_queue_size))
+        self.speech_queue: "queue.Queue[str]" = queue.Queue(maxsize=max(1, max_queue_size))
         self.running = True
         self.is_speaking_now = False
         self._lock = threading.Lock()
@@ -274,12 +276,17 @@ class RobotSpeaker:
                 self.is_speaking_now = True
             print(f"[ROBOT SPEAKS]: {text}")
             try:
-                subprocess.run(
-                    ["espeak-ng", str(text)],
+                cmd = f"espeak-ng --stdout {shlex.quote(str(text))} | pw-play -"
+                result = subprocess.run(
+                    cmd,
+                    shell=True,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
                     timeout=15.0,
                 )
+                if result.returncode != 0 and result.stderr:
+                    print(f"[SPEAKER WARN] pw-play exited {result.returncode}: {result.stderr.strip()}")
             except subprocess.TimeoutExpired:
                 print("[SPEAKER WARN] espeak-ng timed out.")
             except Exception as e:
@@ -1105,8 +1112,9 @@ class OfflineVoiceRecognizer:
         model_path,
         speaker=None,
         vip_ref_paths=None,
-        speaker_threshold: float = 0.48,
-        short_word_threshold: float = 0.45,
+        speaker_threshold: float = 0.45,
+        short_word_threshold: float = 0.40,
+        min_rms: float = 110.0,
         post_speech_hold: float = 1.4,
     ):
         self.command_queue = command_queue
@@ -1115,18 +1123,19 @@ class OfflineVoiceRecognizer:
 
         self.speaker_threshold = float(speaker_threshold)
         self.short_word_threshold = float(short_word_threshold)
+        self.min_rms = float(min_rms)
         self.post_speech_hold = float(post_speech_hold)
 
         # Audio configuration (Matches ESP32-C3 firmware sample rate of 16kHz)
         self.target_rate = 16000
-        self.audio_buffer = deque(maxlen=250)
+        self.audio_buffer: deque[bytes] = deque(maxlen=250)
 
         self._lock = threading.Lock()
         self._speaking_active = False
         self._mute_until = 0.0
         self._needs_flush = False
         self._last_reject_tts_time = 0.0
-        self.speaker_embeddings = {}
+        self.speaker_embeddings: dict[str, Any] = {}
         self.voice_encoder = None
 
         print("[VOICE] Loading offline Vosk model...")
@@ -1170,6 +1179,7 @@ class OfflineVoiceRecognizer:
         )
         self.esp_baud_rate = int(globals().get("ESP_BAUD_RATE", 921600))
 
+        self.esp_audio_serial: Optional[Any] = None
         try:
             self.esp_audio_serial = serial.Serial(
                 self.esp_audio_port, self.esp_baud_rate, timeout=0.01
@@ -1494,6 +1504,15 @@ class OfflineVoiceRecognizer:
                                 self.recognizer.Reset()
                             continue
 
+                        if rms < self.min_rms:
+                            print(
+                                f"[VOICE IGNORED] '{text}' below min_rms ({rms:.1f} < {self.min_rms:.1f}).",
+                                flush=True,
+                            )
+                            with self._lock:
+                                self.recognizer.Reset()
+                            continue
+
                         req_thresh = (
                             self.short_word_threshold if len(words) == 1 else self.speaker_threshold
                         )
@@ -1610,10 +1629,11 @@ class MotorController:
 
     def _write_packet(self, packet: bytes, label: str):
         with self._io_lock:
-            if not self._ensure_connection():
+            if not self._ensure_connection() or self.ser is None:
                 return
+            ser = self.ser
             try:
-                self.ser.write(packet)
+                ser.write(packet)
                 if self.debug:
                     print(f"[SERIAL OUT] {label} | Hex: {packet.hex()}")
             except serial.SerialTimeoutException:
@@ -1623,7 +1643,7 @@ class MotorController:
             except Exception as e:
                 print(f"[WARNING] Serial write error ({label}): {e}")
                 try:
-                    self.ser.close()
+                    ser.close()
                 except Exception:
                     pass
                 self.ser = None
@@ -1828,7 +1848,7 @@ class LatestFrameWorker:
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.max_age_sec = float(max_age_sec)
 
-        self._in_q = queue.Queue(maxsize=1)
+        self._in_q: "queue.Queue[tuple[Any, float]]" = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
         self._latest_result = None
         self._stop_event = threading.Event()
@@ -2221,9 +2241,14 @@ def make_face_worker_fn(
                     else f"STREAK {streak_count}/{streak_limit}"
                 )
                 dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
+                cos_sim_str = (
+                    f"{max(-1.0, min(1.0, 1.0 - float(dist))):.4f}"
+                    if isinstance(dist, (int, float))
+                    else "N/A"
+                )
                 print(
                     f"[FACE DEBUG] {status} ({lock_tag}) | name={name} ({role}) | "
-                    f"dist={dist_str} | max_distance={max_distance:.2f}",
+                    f"dist={dist_str} | cos_sim={cos_sim_str} | max_distance={max_distance:.2f}",
                     flush=True,
                 )
 
@@ -2307,19 +2332,56 @@ def make_gesture_worker_fn(recognizer, *, frame_is_rgb: bool = True):
     return _run_gesture
 
 # -----------------------------------------------------------------------------
-# Target lock
+# Target lock (with hysteresis + cosine similarity)
 # -----------------------------------------------------------------------------
 class FaceTargetLocker:
-    """Maintains a stable follow lock from face worker outputs using confirmed & authorized."""
+    """Maintains a stable follow lock with acquire/hold distance hysteresis."""
 
-    def __init__(self, hold_timeout_s: float = 0.6) -> None:
+    def __init__(
+        self,
+        hold_timeout_s: float = 1.2,
+        acquire_max_dist: float = 0.68,
+        hold_max_dist: float = 0.80,
+    ) -> None:
         self.hold_timeout_s = max(0.0, float(hold_timeout_s))
+        self.acquire_max_dist = float(acquire_max_dist)
+        self.hold_max_dist = float(hold_max_dist)
         self._lock = threading.Lock()
         self.locked_name: Optional[str] = None
         self.locked_role: Optional[str] = None
         self.locked_bbox: Optional[list[int]] = None
         self.locked_dist: Optional[float] = None
+        self.locked_cos_sim: Optional[float] = None
         self.last_seen_ts: float = 0.0
+
+    @staticmethod
+    def _to_float_or_none(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            f = float(val)
+            if f == f and abs(f) != float("inf"):
+                return f
+        return None
+
+    @classmethod
+    def _dist_to_cos_sim(cls, dist: Optional[float]) -> Optional[float]:
+        if dist is None:
+            return None
+        return max(-1.0, min(1.0, 1.0 - dist))
+
+    @staticmethod
+    def _bbox_area(item: dict[str, Any]) -> float:
+        bbox = item.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return 0.0
+        w = max(0.0, float(bbox[2]) - float(bbox[0]))
+        h = max(0.0, float(bbox[3]) - float(bbox[1]))
+        return w * h
+
+    @staticmethod
+    def _clean_bbox(raw_bbox: Any) -> Optional[list[int]]:
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            return [int(v) for v in raw_bbox]
+        return None
 
     def clear(self) -> None:
         with self._lock:
@@ -2327,7 +2389,27 @@ class FaceTargetLocker:
             self.locked_role = None
             self.locked_bbox = None
             self.locked_dist = None
+            self.locked_cos_sim = None
             self.last_seen_ts = 0.0
+
+    def _reset_unlocked_state(self) -> None:
+        self.locked_name = None
+        self.locked_role = None
+        self.locked_bbox = None
+        self.locked_dist = None
+        self.locked_cos_sim = None
+        self.last_seen_ts = 0.0
+
+    def _payload(self, locked: bool, state: str) -> dict[str, Any]:
+        return {
+            "locked": locked,
+            "name": self.locked_name if locked else None,
+            "role": self.locked_role if locked else None,
+            "bbox": list(self.locked_bbox) if (locked and self.locked_bbox is not None) else None,
+            "dist": self.locked_dist if locked else None,
+            "cos_sim": self.locked_cos_sim if locked else None,
+            "state": state,
+        }
 
     def update(
         self,
@@ -2339,87 +2421,84 @@ class FaceTargetLocker:
         ts = time.monotonic() if now is None else float(now)
         desired_name = override_name.strip().lower() if override_name else None
 
-        matches = []
+        matches: list[dict[str, Any]] = []
         if isinstance(face_result, dict):
             raw_matches = face_result.get("matches")
             if isinstance(raw_matches, list):
-                matches = raw_matches
+                matches = [m for m in raw_matches if isinstance(m, dict)]
 
-        # Only consider faces that passed both streak confirmation (confirmed)
-        # and role/override authorization (authorized).
-        eligible: list[dict[str, Any]] = []
+        acquire_candidates: list[dict[str, Any]] = []
         for m in matches:
-            if not isinstance(m, dict):
-                continue
             if not (m.get("confirmed") is True and m.get("authorized") is True):
                 continue
             m_name = str(m.get("name", "")).strip()
-            if not m_name or m_name == "Unknown":
+            if not m_name or m_name.lower() == "unknown":
                 continue
             if desired_name is not None and m_name.lower() != desired_name:
                 continue
-            eligible.append(m)
+            d = self._to_float_or_none(m.get("dist"))
+            if d is None or d > self.acquire_max_dist:
+                continue
+            acquire_candidates.append(m)
 
         with self._lock:
-            if eligible:
-                # Prefer lowest cosine distance, breaking ties by largest bbox area.
-                def _rank(item: dict[str, Any]) -> tuple[float, float]:
-                    dist_val = item.get("dist")
-                    d = float(dist_val) if isinstance(dist_val, (int, float)) else 999.0
-                    bbox = item.get("bbox") or [0, 0, 0, 0]
-                    area = max(0, int(bbox[2]) - int(bbox[0])) * max(0, int(bbox[3]) - int(bbox[1]))
-                    return (d, -float(area))
-
-                best = min(eligible, key=_rank)
-                raw_bbox = best.get("bbox")
-                self.locked_name = str(best["name"])
-                self.locked_role = str(best.get("role", "none"))
-                self.locked_bbox = [int(v) for v in raw_bbox] if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4 else None
-                self.locked_dist = (
-                    float(best["dist"]) if isinstance(best.get("dist"), (int, float)) else None
+            if acquire_candidates:
+                best = min(
+                    acquire_candidates,
+                    key=lambda item: (
+                        self._to_float_or_none(item.get("dist")) or 999.0,
+                        -self._bbox_area(item),
+                    ),
                 )
+                d = self._to_float_or_none(best.get("dist"))
+                self.locked_name = str(best["name"]).strip()
+                self.locked_role = str(best.get("role", "none"))
+                self.locked_bbox = self._clean_bbox(best.get("bbox"))
+                self.locked_dist = d
+                self.locked_cos_sim = self._dist_to_cos_sim(d)
                 self.last_seen_ts = ts
-                return {
-                    "locked": True,
-                    "name": self.locked_name,
-                    "role": self.locked_role,
-                    "bbox": list(self.locked_bbox) if self.locked_bbox is not None else None,
-                    "dist": self.locked_dist,
-                    "state": "LOCKED",
-                }
+                return self._payload(True, "LOCKED")
 
-            # No newly confirmed+authorized match this cycle: check grace window.
             if self.locked_name is not None:
                 if desired_name is not None and self.locked_name.lower() != desired_name:
-                    self.locked_name = None
-                    self.locked_role = None
-                    self.locked_bbox = None
-                    self.locked_dist = None
-                    self.last_seen_ts = 0.0
-                elif (ts - self.last_seen_ts) <= self.hold_timeout_s:
-                    return {
-                        "locked": True,
-                        "name": self.locked_name,
-                        "role": self.locked_role,
-                        "bbox": list(self.locked_bbox) if self.locked_bbox is not None else None,
-                        "dist": self.locked_dist,
-                        "state": "HOLDING",
-                    }
+                    self._reset_unlocked_state()
                 else:
-                    self.locked_name = None
-                    self.locked_role = None
-                    self.locked_bbox = None
-                    self.locked_dist = None
-                    self.last_seen_ts = 0.0
+                    hold_matches: list[dict[str, Any]] = []
+                    for m in matches:
+                        m_name = str(m.get("name", "")).strip()
+                        if m_name.lower() != self.locked_name.lower():
+                            continue
+                        if m.get("authorized") is False:
+                            continue
+                        d = self._to_float_or_none(m.get("dist"))
+                        if d is not None and d <= self.hold_max_dist:
+                            hold_matches.append(m)
 
-            return {
-                "locked": False,
-                "name": None,
-                "role": None,
-                "bbox": None,
-                "dist": None,
-                "state": "UNLOCKED",
-            }
+                    if hold_matches:
+                        best_hold = min(
+                            hold_matches,
+                            key=lambda item: (
+                                self._to_float_or_none(item.get("dist")) or 999.0,
+                                -self._bbox_area(item),
+                            ),
+                        )
+                        d = self._to_float_or_none(best_hold.get("dist"))
+                        if best_hold.get("bbox") is not None:
+                            cleaned = self._clean_bbox(best_hold.get("bbox"))
+                            if cleaned is not None:
+                                self.locked_bbox = cleaned
+                        if d is not None:
+                            self.locked_dist = d
+                            self.locked_cos_sim = self._dist_to_cos_sim(d)
+                        self.last_seen_ts = ts
+                        return self._payload(True, "HOLDING")
+
+                    if (ts - self.last_seen_ts) <= self.hold_timeout_s:
+                        return self._payload(True, "HOLDING")
+
+                    self._reset_unlocked_state()
+
+            return self._payload(False, "UNLOCKED")
 
 # -----------------------------------------------------------------------------
 # Smooths noisy per-frame hand gesture outputs
@@ -2445,9 +2524,10 @@ class GestureDebouncer:
         )
 
         self._lock = threading.Lock()
-        self.window = deque(maxlen=win_len)
-        self.confirmed_cmd = None
-        self._last_seen_done_ts = None
+        window: Optional[Any] = None
+        self.window: deque[Any] = deque(maxlen=win_len)
+        self.confirmed_cmd: Optional[Any] = None
+        self._last_seen_done_ts: Optional[float] = None
 
     def reset(self):
         with self._lock:
@@ -2509,7 +2589,7 @@ def main():
     motor = MotorController(SERIAL_PORT, BAUD_RATE)
     face_db = FaceDatabase(DB_PATH)
     speaker = RobotSpeaker()
-    voice_queue = queue.Queue()
+    voice_queue: "queue.Queue[str]" = queue.Queue()
     voice_rec = None
     gesture_rec = None
 
@@ -2600,7 +2680,7 @@ def main():
     last_snapshot_time = 0.0
     snapshot_cooldown = 15.0
     photo_armed = True
-    last_greeted_times = {}
+    last_greeted_times: dict[str, float] = {}
     greeting_cooldown_seconds = 3600.0
 
     last_sent_source = None
@@ -2633,7 +2713,7 @@ def main():
     IDEAL_BOX_HEIGHT = 125.0
 
     profiler = LoopProfiler(interval=5.0)
-    face_locker = FaceTargetLocker(hold_timeout_s=0.6)
+    face_locker = FaceTargetLocker(hold_timeout_s=1.2, acquire_max_dist=0.68, hold_max_dist=0.80)
 
     def _clear_follow_locks() -> None:
         nonlocal target_clothing_hist, clothing_locked_name, is_clothing_locked, clothing_lock_timer
@@ -2655,7 +2735,7 @@ def main():
     VOICE_POST_SPEECH_COOLDOWN = 1.2
     ignore_voice_until = 0.0
     VOICE_SPEECH_IGNORE_DURATION = 9.0
-    VIP_LOCK_GRACE_SEC = 0.65
+    VIP_LOCK_GRACE_SEC = 1.1
     vip_grace_active = False
     last_vip_lock_mono = 0.0
     last_vip_bbox: list[int] | None = None
@@ -2664,6 +2744,40 @@ def main():
 
     FACE_STRIDE = 4
     GESTURE_STRIDE = 5
+    POSE_STRIDE = 15
+    MAX_POSE_RESULT_AGE = 1.5
+
+    _pose_bbox_lock = threading.Lock()
+    _latest_pose_bbox = None
+
+    def _make_pose_worker_fn(_detector, _bbox_lock, _get_bbox_fn):
+        def _infer(rgb_frame):
+            with _bbox_lock:
+                bbox_snapshot = _get_bbox_fn()
+            is_fall_res, status_res = _detector.process_crop_or_frame(
+                rgb_frame,
+                None,
+                bbox=bbox_snapshot,
+                is_rgb=True,
+                draw_overlay=False,
+            )
+            return {
+                "is_fall": bool(is_fall_res),
+                "status": str(status_res),
+                "timestamp": time.monotonic(),
+            }
+        return _infer
+
+    def _get_latest_pose_bbox():
+        return list(_latest_pose_bbox) if _latest_pose_bbox is not None else None
+
+    pose_worker = LatestFrameWorker(
+        name="pose",
+        infer_fn=_make_pose_worker_fn(pose_fall_detector, _pose_bbox_lock, _get_latest_pose_bbox),
+        log_every_sec=5.0,
+        min_interval_sec=0.15,
+        max_age_sec=0.45,
+    ) if pose_fall_detector is not None else None
     MAX_FACE_RESULT_AGE = 1.0
     MAX_GESTURE_RESULT_AGE = 0.8
 
@@ -2700,10 +2814,37 @@ def main():
         action_thresholds={"TAKE_PHOTO": 5},
     )
 
+    _tts_queue: "queue.Queue[str]" = queue.Queue(maxsize=4)
+
+    def _tts_worker() -> None:
+        while True:
+            text = _tts_queue.get()
+            try:
+                if text and speaker is not None:
+                    speaker.say(text)
+            except Exception as e:
+                print(f"[WARNING] TTS error: {e}", flush=True)
+            finally:
+                _tts_queue.task_done()
+
+    threading.Thread(target=_tts_worker, name="tts-worker", daemon=True).start()
+
     def say_async(text: Optional[str]) -> None:
         if not text or speaker is None:
             return
-        speaker.say(text)
+        try:
+            _tts_queue.put_nowait(text)
+        except queue.Full:
+            # Drop oldest queued phrase so speech stays responsive without blocking the loop
+            try:
+                _tts_queue.get_nowait()
+                _tts_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                _tts_queue.put_nowait(text)
+            except queue.Full:
+                pass
 
     try:
         _last_vip_summary = None
@@ -2857,29 +2998,6 @@ def main():
                     if (current_time - result_ts) <= MAX_FACE_RESULT_AGE:
                         face_matches = latest_face_result.get("matches", [])
 
-                for match in face_matches:
-                    name = match.get("name")
-                    if name and name != "Unknown":
-                        if name not in last_greeted_times or (
-                            current_time - last_greeted_times[name] > greeting_cooldown_seconds
-                        ):
-                            if speaker:
-                                if voice_rec and hasattr(voice_rec, "say_muted"):
-                                    voice_rec.say_muted(
-                                        f"Hello {name}. Welcome back.",
-                                        extra_hold=2.2,
-                                        cooldown=1.4,
-                                    )
-                                else:
-                                    if voice_rec:
-                                        voice_rec.set_speaking(True)
-                                    try:
-                                        speaker.say(f"Hello {name}. Welcome back.")
-                                    finally:
-                                        if voice_rec:
-                                            voice_rec.set_speaking(False, cooldown=1.4)
-                            last_greeted_times[name] = current_time
-
                 filtered_face_result = (
                     {
                         "matches": face_matches,
@@ -2894,6 +3012,39 @@ def main():
                     override_name=active_override,
                     now=now_mono,
                 )
+
+                lock_state = lock_status.get("state", "UNLOCKED")
+                locked_name = lock_status.get("name")
+                lock_dist = lock_status.get("dist")
+                lock_cos = lock_status.get("cos_sim")
+                lock_dist_str = f"{lock_dist:.4f}" if isinstance(lock_dist, (int, float)) else "N/A"
+                lock_cos_str = f"{lock_cos:.4f}" if isinstance(lock_cos, (int, float)) else "N/A"
+
+                if lock_state == "LOCKED" and locked_name and locked_name != "Unknown":
+                    if locked_name not in last_greeted_times or (
+                        current_time - last_greeted_times[locked_name] > greeting_cooldown_seconds
+                    ):
+                        print(
+                            f"[LOCK GREET] state={lock_state} | name={locked_name} | "
+                            f"dist={lock_dist_str} | cos_sim={lock_cos_str}",
+                            flush=True,
+                        )
+                        if speaker:
+                            if voice_rec and hasattr(voice_rec, "say_muted"):
+                                voice_rec.say_muted(
+                                    f"Hello {locked_name}. Welcome back.",
+                                    extra_hold=2.2,
+                                    cooldown=1.4,
+                                )
+                            else:
+                                if voice_rec:
+                                    voice_rec.set_speaking(True)
+                                try:
+                                    speaker.say(f"Hello {locked_name}. Welcome back.")
+                                finally:
+                                    if voice_rec:
+                                        voice_rec.set_speaking(False, cooldown=1.4)
+                        last_greeted_times[locked_name] = current_time
 
                 chosen_det = None
                 authorized_face_detected = False
@@ -3118,12 +3269,32 @@ def main():
                         _last_vip_log_time = now_mono
                     _last_vip_summary = _vip_summary
 
+                locker_is_locked = bool(lock_status.get("locked"))
+                locker_name = lock_status.get("name")
+
                 vip_match = next(
-                    (m for m in face_matches if m.get("authorized") and m.get("confirmed")),
+                    (
+                        m
+                        for m in face_matches
+                        if m.get("authorized")
+                        and m.get("confirmed")
+                        and isinstance(m.get("dist"), (int, float))
+                        and float(m.get("dist")) <= 0.68
+                        and (
+                            not locker_is_locked
+                            or not locker_name
+                            or str(m.get("name", "")).strip().lower() == str(locker_name).strip().lower()
+                        )
+                    ),
                     None,
                 )
 
                 if vip_match is not None:
+                    if not vip_grace_active and last_vip_name is not None:
+                        print(
+                            f"[LOCK RECOVERED] name={vip_match.get('name')} | dist={vip_match.get('dist')}",
+                            flush=True,
+                        )
                     vip_grace_active = True
                     last_vip_lock_mono = now_mono
                     last_vip_bbox = list(vip_match["bbox"])
@@ -3134,16 +3305,30 @@ def main():
                     current_tracked_name = last_vip_name
                     target_role_to_follow = last_vip_role
 
-                elif vip_grace_active and (now_mono - last_vip_lock_mono) <= VIP_LOCK_GRACE_SEC:
+                elif (
+                    vip_grace_active
+                    and locker_is_locked
+                    and last_vip_name is not None
+                    and (now_mono - last_vip_lock_mono) <= VIP_LOCK_GRACE_SEC
+                ):
                     authorized_face_detected = True
-                    current_tracked_name = last_vip_name or current_tracked_name
+                    current_tracked_name = last_vip_name
                     target_role_to_follow = last_vip_role or target_role_to_follow
 
-                    if face_matches and last_vip_bbox is not None:
+                    same_name_matches = [
+                        m
+                        for m in face_matches
+                        if str(m.get("name", "")).strip().lower() == last_vip_name.strip().lower()
+                        and m.get("authorized") is not False
+                        and isinstance(m.get("bbox"), (list, tuple))
+                        and len(m["bbox"]) == 4
+                    ]
+
+                    if same_name_matches and last_vip_bbox is not None:
                         lx1, ly1, lx2, ly2 = last_vip_bbox
                         lcx, lcy = (lx1 + lx2) * 0.5, (ly1 + ly2) * 0.5
                         best_box_match = min(
-                            face_matches,
+                            same_name_matches,
                             key=lambda m: (
                                 ((m["bbox"][0] + m["bbox"][2]) * 0.5 - lcx) ** 2
                                 + ((m["bbox"][1] + m["bbox"][3]) * 0.5 - lcy) ** 2
@@ -3157,18 +3342,18 @@ def main():
                             "authorized": True,
                         }
                         last_vip_bbox = list(best_box_match["bbox"])
-
-                    elif last_vip_bbox is not None:
-                        active_target = {
-                            "name": last_vip_name,
-                            "role": last_vip_role,
-                            "bbox": list(last_vip_bbox),
-                            "confirmed": False,
-                            "authorized": True,
-                        }
+                    else:
+                        active_target = None
                 else:
+                    if vip_grace_active:
+                        print(
+                            f"[LOCK LOST] name={last_vip_name} | locker_state={lock_status.get('state')}",
+                            flush=True,
+                        )
                     vip_grace_active = False
                     last_vip_bbox = None
+                    active_target = None
+                    authorized_face_detected = False
 
                 # Always reset per-frame target variables before evaluating active_target
                 target_bbox = None
@@ -3177,23 +3362,26 @@ def main():
                 if active_target is not None:
                     raw_xmin, raw_ymin, raw_xmax, raw_ymax = active_target["bbox"]
 
-                    if not hasattr(servo_tracker, "smoothed_bbox") or servo_tracker.smoothed_bbox is None:
-                        servo_tracker.smoothed_bbox = [
+                    prev_bbox: Optional[list[float]] = getattr(servo_tracker, "smoothed_bbox", None)
+                    if prev_bbox is None or len(prev_bbox) != 4:
+                        new_bbox: list[float] = [
                             float(raw_xmin),
                             float(raw_ymin),
                             float(raw_xmax),
                             float(raw_ymax),
                         ]
                     else:
-                        sx1, sy1, sx2, sy2 = servo_tracker.smoothed_bbox
-                        servo_tracker.smoothed_bbox = [
-                            BOX_ALPHA * raw_xmin + (1.0 - BOX_ALPHA) * sx1,
-                            BOX_ALPHA * raw_ymin + (1.0 - BOX_ALPHA) * sy1,
-                            BOX_ALPHA * raw_xmax + (1.0 - BOX_ALPHA) * sx2,
-                            BOX_ALPHA * raw_ymax + (1.0 - BOX_ALPHA) * sy2,
+                        sx1, sy1, sx2, sy2 = prev_bbox
+                        new_bbox = [
+                            BOX_ALPHA * float(raw_xmin) + (1.0 - BOX_ALPHA) * float(sx1),
+                            BOX_ALPHA * float(raw_ymin) + (1.0 - BOX_ALPHA) * float(sy1),
+                            BOX_ALPHA * float(raw_xmax) + (1.0 - BOX_ALPHA) * float(sx2),
+                            BOX_ALPHA * float(raw_ymax) + (1.0 - BOX_ALPHA) * float(sy2),
                         ]
 
-                    xmin, ymin, xmax, ymax = [int(round(v)) for v in servo_tracker.smoothed_bbox]
+                    setattr(servo_tracker, "smoothed_bbox", new_bbox)
+
+                    xmin, ymin, xmax, ymax = [int(round(v)) for v in new_bbox]
                     target_bbox = [xmin, ymin, xmax, ymax]
                     target_x_center = int((xmin + xmax) / 2)
                     person_box_height = float(max(0, ymax - ymin))
@@ -3206,8 +3394,9 @@ def main():
                     if manual_voice_override is None:
                         current_frame_command = latest_dist_cmd
                         current_source = "TRACKING_DISTANCE"
+
                 else:
-                    servo_tracker.smoothed_bbox = None
+                    setattr(servo_tracker, "smoothed_bbox", None)
                     target_bbox = None
                     target_x_center = None
                     dist_ctrl.reset()
@@ -3220,18 +3409,18 @@ def main():
                 fall_status = "OK"
                 fresh_bbox = chosen_det["bbox"] if chosen_det is not None else None
 
-                if frame_count > 0 and frame_count % 15 == 0:
-                    is_fall, fall_status = pose_fall_detector.process_crop_or_frame(
-                        frame,
-                        display_frame,
-                        bbox=fresh_bbox,
-                        is_rgb=True,
-                        draw_overlay=True,
-                    )
-                    persisted_is_fall = is_fall
-                    persisted_fall_status = fall_status
+                if pose_worker is not None and frame_count > 0 and frame_count % POSE_STRIDE == 0:
+                    with _pose_bbox_lock:
+                        _latest_pose_bbox = list(fresh_bbox) if fresh_bbox is not None else None
+                    pose_worker.submit(frame, capture_ts=capture_ts)
 
-                elif frame_count > 0:
+                if pose_worker is not None:
+                    latest_pose_res = pose_worker.get_latest()
+                    if latest_pose_res and (time.monotonic() - latest_pose_res.get("timestamp", 0.0)) <= MAX_POSE_RESULT_AGE:
+                        persisted_is_fall = bool(latest_pose_res.get("is_fall", False))
+                        persisted_fall_status = str(latest_pose_res.get("status", "OK"))
+
+                if frame_count > 0:
                     is_fall = persisted_is_fall if "persisted_is_fall" in locals() else False
                     fall_status = (
                         persisted_fall_status if "persisted_fall_status" in locals() else "OK"
@@ -3358,41 +3547,42 @@ def main():
 
                         ALPHA = 0.35
                         raw_y_center = int((target_bbox[1] + target_bbox[3]) / 2)
-                        if (
-                            not hasattr(servo_tracker, "smoothed_x")
-                            or servo_tracker.smoothed_x is None
-                            or not hasattr(servo_tracker, "smoothed_y")
-                            or servo_tracker.smoothed_y is None
-                        ):
-                            servo_tracker.smoothed_x = float(target_x_center)
-                            servo_tracker.smoothed_y = float(raw_y_center)
+
+                        prev_x: Optional[float] = getattr(servo_tracker, "smoothed_x", None)
+                        prev_y: Optional[float] = getattr(servo_tracker, "smoothed_y", None)
+
+                        if prev_x is None or prev_y is None:
+                            new_x = float(target_x_center)
+                            new_y = float(raw_y_center)
                         else:
-                            servo_tracker.smoothed_x = (ALPHA * target_x_center) + (
-                                (1.0 - ALPHA) * servo_tracker.smoothed_x
-                            )
-                            servo_tracker.smoothed_y = (ALPHA * raw_y_center) + (
-                                (1.0 - ALPHA) * servo_tracker.smoothed_y
-                            )
+                            new_x = (ALPHA * float(target_x_center)) + ((1.0 - ALPHA) * float(prev_x))
+                            new_y = (ALPHA * float(raw_y_center)) + ((1.0 - ALPHA) * float(prev_y))
 
-                        steering_error = int(round(servo_tracker.smoothed_x - (img_w // 2)))
-                        vertical_error = int(round(servo_tracker.smoothed_y - (img_h // 2)))
+                        setattr(servo_tracker, "smoothed_x", new_x)
+                        setattr(servo_tracker, "smoothed_y", new_y)
 
-                        DEADZONE_X = 24
-                        DEADZONE_Y = 24
+                        steering_error = int(round(new_x - (img_w // 2)))
+                        vertical_error = int(round(new_y - (img_h // 2)))
+
+                        DEADZONE_X = 28
+                        DEADZONE_Y = 28
 
                         if abs(steering_error) < DEADZONE_X:
                             steering_error = 0
                         if abs(vertical_error) < DEADZONE_Y:
                             vertical_error = 0
 
-                        MAX_STEP = 1.2
-                        pan_delta = max(-MAX_STEP, min(MAX_STEP, steering_error * 0.012))
-                        tilt_delta = max(-MAX_STEP, min(MAX_STEP, vertical_error * 0.012))
-                        servo_tracker.pan_angle = max(
-                            PAN_MIN, min(PAN_MAX, servo_tracker.pan_angle - pan_delta)
+                        MAX_STEP = 1.6
+                        PAN_GAIN = 0.011
+                        TILT_GAIN = 0.011
+                        pan_delta: float = max(-MAX_STEP, min(MAX_STEP, float(steering_error) * PAN_GAIN))
+                        tilt_delta: float = max(-MAX_STEP, min(MAX_STEP, float(vertical_error) * TILT_GAIN))
+
+                        servo_tracker.pan_angle = int(
+                            round(max(PAN_MIN, min(PAN_MAX, float(servo_tracker.pan_angle) - pan_delta)))
                         )
-                        servo_tracker.tilt_angle = max(
-                            TILT_MIN, min(TILT_MAX, servo_tracker.tilt_angle - tilt_delta)
+                        servo_tracker.tilt_angle = int(
+                            round(max(TILT_MIN, min(TILT_MAX, float(servo_tracker.tilt_angle) - tilt_delta)))
                         )
 
                         if servo_tracker.pan_angle <= PAN_MIN or servo_tracker.pan_angle >= PAN_MAX:
@@ -3405,12 +3595,13 @@ def main():
                         is_tracking_active = True
 
                         turn_boost = int(abs(steering_error) * 0.25)
+                        drive_speed: int
                         if current_frame_command != "STOP":
-                            drive_speed = max(
-                                BASE_FOLLOW_SPEED, min(90, BASE_FOLLOW_SPEED + turn_boost)
+                            drive_speed = int(
+                                max(BASE_FOLLOW_SPEED, min(90, BASE_FOLLOW_SPEED + turn_boost))
                             )
                         elif abs(steering_error) > 0:
-                            drive_speed = max(15, min(60, int(abs(steering_error) * 0.35)))
+                            drive_speed = int(max(15, min(60, abs(steering_error) * 0.35)))
                         else:
                             drive_speed = 0
 
@@ -3430,8 +3621,8 @@ def main():
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 165, 0), 2)
 
                     else:
-                        servo_tracker.smoothed_x = None
-                        servo_tracker.smoothed_y = None
+                        setattr(servo_tracker, "smoothed_x", None)
+                        setattr(servo_tracker, "smoothed_y", None)
                         is_tracking_active = False
 
                         current_frame_command = "STOP"
@@ -3521,6 +3712,12 @@ def main():
             print(f"[WARNING] gesture_worker stop error: {e}")
 
         try:
+            if pose_worker:
+                pose_worker.stop()
+        except Exception as e:
+            print(f"[WARNING] pose_worker stop error: {e}")
+
+        try:
             if motor:
                 motor.send_command("HOLD", "STOP")
                 motor.close()
@@ -3577,4 +3774,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
